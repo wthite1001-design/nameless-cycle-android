@@ -8,7 +8,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
@@ -28,7 +28,10 @@ jobs:
       - name: Prepare Android SDK and check build tools
         run: |
           set -euo pipefail
-          sdkmanager 'platforms;android-35' 'build-tools;34.0.0' 'build-tools;35.0.0' 'platform-tools'
+          for pkg in 'platforms;android-35' 'build-tools;35.0.0'; do
+            dir="${pkg/;/\/}"
+            if [ ! -d "$ANDROID_HOME/$dir" ]; then sdkmanager "$pkg"; fi
+          done
           java -version
           python3.11 --version
           gradle --version
@@ -47,7 +50,12 @@ jobs:
             mkdir -p ~/.android
             printf '%s' "$OLD_KEY" | base64 --decode > ~/.android/debug.keystore
           fi
-          test -s ~/.android/debug.keystore || { echo '::error::Original signing key missing. Release NOT replaced.'; exit 1; }
+          if [ ! -s ~/.android/debug.keystore ]; then
+            echo 'Original signing key missing. Release NOT replaced.' >> "$GITHUB_STEP_SUMMARY"
+            echo '::error::Original signing key missing. Release NOT replaced.'
+            exit 1
+          fi
+          keytool -list -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey >/dev/null
       - name: Unpack protected project and validate Python
         run: |
           set -euo pipefail
@@ -60,6 +68,13 @@ jobs:
           test -f android/app/proguard-rules.pro
           python3.11 - <<'PY'
           from pathlib import Path
+          import sys
+          gradle = Path('android/app/build.gradle')
+          config = gradle.read_text()
+          config = config.replace('pyc { src true }', 'pyc { src = true }')
+          config = config.replace("buildPython('python3.11')", 'buildPython(' + repr(sys.executable) + ')')
+          gradle.write_text(config)
+          print('Chaquopy build configuration normalized; bytecode protection retained.')
           for path in Path('android/app/src/main/python').rglob('*.py'):
               compile(path.read_bytes(), str(path), 'exec')
           print('Python syntax OK')
@@ -69,6 +84,23 @@ jobs:
         run: |
           set -euo pipefail
           gradle --no-daemon --no-build-cache --stacktrace --console=plain :app:assembleDebug 2>&1 | tee "$RUNNER_TEMP/nameless-build.log"
+      - name: Show build error in Actions summary
+        if: ${{ failure() }}
+        env:
+          LOG_FILE: ${{ runner.temp }}/nameless-build.log
+        run: |
+          {
+            echo '## Android build failed'
+            if [ -f "$LOG_FILE" ]; then
+              echo '### Error details'
+              echo '```text'
+              grep -n -m 1 -A 30 -E '^\* What went wrong:|^FAILURE:|^e: |^.*error:' "$LOG_FILE" || true
+              echo '```'
+              echo 'Full build log is attached as an artifact.'
+            else
+              echo 'Failed before Gradle build. Check the first red step in this job.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload build log on failure
         if: ${{ failure() }}
         uses: actions/upload-artifact@v4
