@@ -1,12 +1,15 @@
-name: 無名輪迴｜4.7.4 扣人際加強版
+name: 無名輪迴｜舊版相容更新
 on:
   workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
 jobs:
   android:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      ORIGINAL_CERT: '9f6e4662e8690745f3cf341b3968d9531afe4919372e360d41bb422deb62a093'
+      ORIGINAL_PACKAGE: com.namelesscycle.game
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -19,69 +22,84 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+      - name: 嘗試恢復歷史簽章快取
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: nameless-cycle-formal-debug-keystore-v1
       - name: 解壓縮 Android 專案
-        run: unzip -q NamelessCycle_Android_Project.zip -d android
-      - name: 編譯 Debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf android
+          if [[ -f NamelessCycle_Android_Project.zip ]]; then
+            unzip -q NamelessCycle_Android_Project.zip -d android
+          elif [[ -f NamelessCycle_AndroidSource.zip ]]; then
+            unzip -q NamelessCycle_AndroidSource.zip -d android
+          else
+            echo '::error::找不到 Android 專案 ZIP'
+            exit 1
+          fi
+          test -f android/app/build.gradle
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > android/local.properties
+      - name: 如有原始金鑰備份則還原
+        env:
+          OLD_KEY: ${{ secrets.NAMELESS_ORIGINAL_KEYSTORE_B64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$OLD_KEY" ]]; then
+            umask 077
+            mkdir -p "$HOME/.android"
+            printf '%s' "$OLD_KEY" | base64 --decode > "$HOME/.android/debug.keystore"
+          fi
+          # Make the legacy debug keystore location explicit if it exists.
+          if [[ -s "$HOME/.android/debug.keystore" ]]; then
+            cert="$(keytool -exportcert -keystore "$HOME/.android/debug.keystore" -alias androiddebugkey -storepass android | sha256sum | cut -d' ' -f1)"
+            if [[ "$cert" != "$ORIGINAL_CERT" ]]; then
+              echo '::error::現有金鑰與追逐戰版不同，不覆蓋或發布 APK。'
+              exit 1
+            fi
+            # AGP can use a different Android user home; explicitly select the matching store.
+            printf '\nandroid.signingConfigs.debug.storeFile = file("%s")\n' "$HOME/.android/debug.keystore" >> android/app/build.gradle
+          fi
+      - name: 沿用舊版流程編譯 Debug APK
         working-directory: android
         run: gradle --no-daemon assembleDebug
-      - name: 上傳 APK 檔案
+      - name: 檢查實際簽署路徑
+        working-directory: android
+        run: gradle --no-daemon :app:signingReport
+      - name: 驗證 APK 是否符合原始追逐戰版
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk=android/app/build/outputs/apk/debug/app-debug.apk
+          test -s "$apk"
+          sdk_tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          test -x "$sdk_tools/apksigner"
+          test -x "$sdk_tools/aapt"
+          report="$("$sdk_tools/apksigner" verify --verbose --print-certs "$apk")"
+          printf '%s\n' "$report"
+          actual="$(printf '%s\n' "$report" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
+          count="$(printf '%s\n' "$report" | grep -cE '^Signer #[0-9]+ certificate SHA-256 digest: ' || true)"
+          badging="$("$sdk_tools/aapt" dump badging "$apk")"
+          pkg="$(printf '%s\n' "$badging" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
+          ver="$(printf '%s\n' "$badging" | sed -n "s/^package: .*versionCode='\([0-9]*\)'.*/\1/p")"
+          echo "Package: $pkg; versionCode: $ver"
+          echo "Expected certificate: $ORIGINAL_CERT"
+          echo "Actual certificate: $actual"
+          if [[ "$count" != 1 || "$actual" != "$ORIGINAL_CERT" ]]; then
+            echo '::error::SIGNATURE_MISMATCH：舊版私鑰未恢復，不能正常覆蓋，不上傳 APK。'
+            exit 1
+          fi
+          if [[ "$pkg" != "$ORIGINAL_PACKAGE" || ! "$ver" =~ ^[0-9]+$ ]] || (( ver < 4704 )); then
+            echo '::error::套件名稱或版本代碼不符合追逐戰版。'
+            exit 1
+          fi
+          echo 'SIGNATURE_MATCH：APK 簽章、套件名稱、版本代碼符合檢查。'
+      - name: 上傳已驗證的更新 APK
         uses: actions/upload-artifact@v4
         with:
-          name: 無名輪迴-Android-APK-待確認簽章
+          name: 無名輪迴-舊版相容更新-APK
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
-
-      # 原本的編譯與 Artifact 上傳流程維持不變；以下只控制公開發布。
-      - name: 確認是否可以覆蓋舊版
-        id: compatibility
-        env:
-          GH_TOKEN: ${{ github.token }}
-          OLD_CERT: 9f6e4662e8690745f3cf341b3968d9531afe4919372e360d41bb422deb62a093
-        shell: bash
-        run: |
-          set -euo pipefail
-          stop() {
-            echo 'compatible=false' >> "$GITHUB_OUTPUT"
-            echo "::warning::$1"
-            printf '### APK 已編譯，但未發布\n%s\n請勿解除安裝舊版或將此測試 APK 當作可覆蓋更新。\n' "$1" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          }
-          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-          [[ -n "$sdk" ]] || stop '找不到 Android SDK，無法檢查 APK 簽章。'
-          tools="$sdk/build-tools/35.0.0"
-          if [[ ! -x "$tools/apksigner" || ! -x "$tools/aapt" ]]; then
-            tools=$(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
-          fi
-          [[ -x "$tools/apksigner" && -x "$tools/aapt" ]] || stop '找不到 APK 驗證工具。'
-          apk=android/app/build/outputs/apk/debug/app-debug.apk
-          fingerprint() {
-            "$tools/apksigner" verify --print-certs "$1" | awk '/certificate SHA-256 digest:/ {print tolower($NF)}'
-          }
-          identity() {
-            "$tools/aapt" dump badging "$1" | sed -n '1p'
-          }
-          new_cert=$(fingerprint "$apk") || stop '新版 APK 簽章驗證失敗。'
-          printf '新版憑證 SHA-256: %s\n' "$new_cert"
-          [[ "$new_cert" == "$OLD_CERT" ]] || stop '新版 APK 與已提供的 v4.7.4 舊 APK 簽章不同，Android 無法正常覆蓋安裝。'
-          mkdir -p old-release
-          gh release download v4.7.4 --pattern NamelessCycle-v4.7.4.apk --dir old-release || stop '無法取得既有公開 APK，為安全起見不覆蓋下載載點。'
-          old=old-release/NamelessCycle-v4.7.4.apk
-          old_cert=$(fingerprint "$old") || stop '既有公開 APK 簽章驗證失敗。'
-          [[ "$old_cert" == "$OLD_CERT" ]] || stop '公開舊 APK 與已提供的舊 APK 簽章不同。'
-          old_id=$(identity "$old") || stop '無法讀取舊 APK 套件資訊。'
-          new_id=$(identity "$apk") || stop '無法讀取新 APK 套件資訊。'
-          [[ "$old_id" == *"name='com.namelesscycle.game'"* && "$new_id" == *"name='com.namelesscycle.game'"* ]] || stop 'APK 套件名稱不一致。'
-          old_code=$(sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" <<< "$old_id")
-          new_code=$(sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" <<< "$new_id")
-          [[ "$old_code" =~ ^[0-9]+$ && "$new_code" == 4707 && "$new_code" -gt "$old_code" ]] || stop '新版版本代碼不符合覆蓋更新要求。'
-          echo 'compatible=true' >> "$GITHUB_OUTPUT"
-          echo '### 新舊 APK 套件、簽章和版本代碼檢查通過' >> "$GITHUB_STEP_SUMMARY"
-      - name: 通過檢查後覆蓋原下載載點
-        if: steps.compatibility.outputs.compatible == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          cp android/app/build/outputs/apk/debug/app-debug.apk NamelessCycle-v4.7.4.apk
-          gh release upload v4.7.4 NamelessCycle-v4.7.4.apk --clobber
