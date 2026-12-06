@@ -1,0 +1,75 @@
+name: 無名輪迴｜檢查剩餘歷史快取
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    name: Inspect ${{ matrix.label }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: jars-after
+            key: gradle-instrumented-jars-v1-cfe1c64506572993f68532bfb474eeee
+            path: /home/runner/.gradle/caches/jars-*/*/
+          - label: groovy-after
+            key: gradle-groovy-dsl-v1-a183a648cf32dbcf3dd340e052edbbdb
+            path: /home/runner/.gradle/caches/*/groovy-dsl/*/
+          - label: jars-before
+            key: gradle-instrumented-jars-v1-45380c461fc8b266f060b9dca86cb939
+            path: /home/runner/.gradle/caches/jars-*/*/
+          - label: groovy-before
+            key: gradle-groovy-dsl-v1-789b7358051bc8794ebbac8a686eaefa
+            path: /home/runner/.gradle/caches/*/groovy-dsl/*/
+    steps:
+      - name: Restore exact historical cache (read only)
+        id: restore
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ matrix.key }}
+          path: ${{ matrix.path }}
+          fail-on-cache-miss: false
+      - name: Inspect restored files
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
+          CACHE_PATH: ${{ matrix.path }}
+          ORIGINAL_CERT: '9f6e4662e8690745f3cf341b3968d9531afe4919372e360d41bb422deb62a093'
+        run: |
+          set -euo pipefail
+          if [[ "$CACHE_HIT" != true ]]; then
+            echo 'CACHE_NOT_RESTORED'
+            exit 1
+          fi
+          python3 - <<'PYCODE'
+          import os, pathlib, glob, hashlib, subprocess
+          roots = [pathlib.Path(x) for x in glob.glob(os.environ['CACHE_PATH'])]
+          files = set()
+          for root in roots:
+              files.update(p for p in root.rglob('*') if p.is_file() and not p.is_symlink())
+          print('RESTORED_FILES:', len(files))
+          if not files:
+              raise SystemExit('NO_FILES_AT_EXPECTED_PATH')
+          candidates = []
+          for p in sorted(files):
+              with p.open('rb') as f:
+                  header = f.read(16)
+              if (p.suffix.lower() in {'.jks', '.keystore', '.p12', '.pfx', '.bks', '.jceks', '.pem', '.key'}
+                  or header[:4] in {bytes.fromhex('feedfeed'), bytes.fromhex('cececece')}
+                  or header.startswith(b'-----BEGIN')
+                  or (header.startswith(b'0') and b'\x02\x01\x03' in header)):
+                  candidates.append(p)
+          print('KEYSTORE_CANDIDATES:', len(candidates))
+          matched = False
+          for p in candidates:
+              print('Candidate:', p)
+              result = subprocess.run(['keytool', '-exportcert', '-keystore', str(p), '-alias', 'androiddebugkey', '-storepass', 'android'], capture_output=True)
+              if result.returncode == 0:
+                  fingerprint = hashlib.sha256(result.stdout).hexdigest()
+                  print('Certificate SHA256:', fingerprint)
+                  if fingerprint == os.environ['ORIGINAL_CERT']:
+                      matched = True
+          print('MATCH_FOUND' if matched else 'NO_VERIFIED_MATCH' if candidates else 'NO_KEYSTORE_CANDIDATES')
+          PYCODE
