@@ -80,8 +80,14 @@ jobs:
           test -x "$sdk_tools/aapt"
           report="$("$sdk_tools/apksigner" verify --verbose --print-certs "$apk")"
           printf '%s\n' "$report"
-          actual="$(printf '%s\n' "$report" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
-          count="$(printf '%s\n' "$report" | grep -cE '^Signer #[0-9]+ certificate SHA-256 digest: ' || true)"
+          # Support both historical and current apksigner output formats.
+          fingerprints="$(printf '%s\n' "$report" | sed -nE 's/^[[:space:]]*(Signer #[0-9]+|V[0-9]+ Signer( #[0-9]+)?):? certificate SHA-256 digest:[[:space:]]*([[:xdigit:]]{64})[[:space:]]*$/\3/p' | tr '[:upper:]' '[:lower:]' | sort -u)"
+          if [[ -z "$fingerprints" ]]; then
+            echo '::error::CERTIFICATE_PARSE_ERROR: 無法辨識 apksigner 的憑證輸出格式，尚未判斷簽章是否相容。'
+            exit 1
+          fi
+          actual="$fingerprints"
+          count="$(printf '%s\n' "$fingerprints" | wc -l | tr -d '[:space:]')"
           badging="$("$sdk_tools/aapt" dump badging "$apk")"
           pkg="$(printf '%s\n' "$badging" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
           ver="$(printf '%s\n' "$badging" | sed -n "s/^package: .*versionCode='\([0-9]*\)'.*/\1/p")"
@@ -89,7 +95,7 @@ jobs:
           echo "Expected certificate: $ORIGINAL_CERT"
           echo "Actual certificate: $actual"
           if [[ "$count" != 1 || "$actual" != "$ORIGINAL_CERT" ]]; then
-            echo '::error::SIGNATURE_MISMATCH：舊版私鑰未恢復，不能正常覆蓋，不上傳 APK。'
+            echo '::error::SIGNATURE_MISMATCH：實際 APK 憑證與原始追逐戰版不同，不上傳 APK。'
             exit 1
           fi
           if [[ "$pkg" != "$ORIGINAL_PACKAGE" || ! "$ver" =~ ^[0-9]+$ ]] || (( ver < 4704 )); then
