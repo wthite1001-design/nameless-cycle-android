@@ -1,0 +1,34 @@
+name: 無名輪迴｜編譯更新助手
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-updater:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Prepare SDK
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Extract independent updater project
+        run: |
+          mkdir -p updater
+          unzip -oq NamelessUpdater_Project.zip -d updater
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > updater/local.properties
+      - name: Build updater test APK
+        working-directory: updater
+        run: gradle --no-daemon assembleDebug
+      - name: Upload updater only
+        uses: actions/upload-artifact@v4
+        with:
+          name: NamelessUpdater-Test-APK
+          path: updater/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
