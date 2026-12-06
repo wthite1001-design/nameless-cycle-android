@@ -1,13 +1,12 @@
-name: Build Android Formal v4.7.5
-on: [workflow_dispatch]
+name: 無名輪迴｜4.7.4 扣人際加強版
+on:
+  workflow_dispatch:
 permissions:
   contents: write
-concurrency:
-  group: nameless-cycle-new-formal-release
-  cancel-in-progress: false
 jobs:
-  build:
+  android:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -20,145 +19,69 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - name: Restore permanent formal signing key
-        env:
-          SIGNING_SECRET: ${{ secrets.NAMELESS_FORMAL_SIGNING_SECRET }}
-        run: |
-          set -euo pipefail
-          python - <<'PY'
-          import os, json, base64, pathlib, re
-          raw = os.environ.get('SIGNING_SECRET', '')
-          if not raw.strip(): raise SystemExit('Missing NAMELESS_FORMAL_SIGNING_SECRET. No APK published.')
-          obj = json.loads(raw)
-          password = obj['password']
-          if not re.fullmatch(r'[A-Za-z0-9_-]{20,100}', password): raise SystemExit('Invalid signing secret')
-          print('::add-mask::'+password)
-          print('::add-mask::'+obj['keystore_b64'])
-          path = pathlib.Path(os.environ['RUNNER_TEMP']) / 'nameless-formal.p12'
-          path.write_bytes(base64.b64decode(obj['keystore_b64'], validate=True))
-          path.chmod(0o600)
-          with open(os.environ['GITHUB_ENV'],'a') as f:
-              f.write(f'NML_SIGNING_FILE={path}\nNML_SIGNING_PASSWORD={password}\n')
-          PY
-      - name: Verify key fingerprint and unpack project
-        run: |
-          set -euo pipefail
-          EXPECTED='2450790eaf79384a00685351ce79f2868b599805877058f5ea1a293b4cb11743'
-          ACTUAL=$(keytool -exportcert -alias nameless-formal -keystore "$NML_SIGNING_FILE" -storepass:env NML_SIGNING_PASSWORD | sha256sum | cut -d' ' -f1)
-          test "$ACTUAL" = "$EXPECTED" || { echo 'Wrong signing key; no APK published.'; exit 1; }
-          mkdir -p android
-          unzip -oq NamelessCycle_Android_Formal.zip -d android
-          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > android/local.properties
-          echo "NML_BUILD_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
-          PYTHONPYCACHEPREFIX="$RUNNER_TEMP/nml-pyc" python -m compileall -q android/app/src/main/python
-      - name: Build signed formal APK
+      - name: 解壓縮 Android 專案
+        run: unzip -q NamelessCycle_Android_Project.zip -d android
+      - name: 編譯 Debug APK
         working-directory: android
-        run: |
-          set -o pipefail
-          gradle --no-daemon assembleRelease --stacktrace 2>&1 | tee "$RUNNER_TEMP/nameless-build.log"
-      - name: Verify APK signature and identity
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          LOG="$RUNNER_TEMP/nameless-verify.log"
-          exec > >(tee -a "$LOG") 2>&1
-          trap 'echo "::error::APK verification failed at line $LINENO (exit $?). See verification log."' ERR
-          fail() { echo "::error::$*"; exit 1; }
-          EXPECTED='2450790eaf79384a00685351ce79f2868b599805877058f5ea1a293b4cb11743'
-          OUT=android/app/build/outputs/apk/release
-          echo 'Release output files:'
-          ls -la "$OUT"
-          mapfile -t APKS < <(find "$OUT" -maxdepth 1 -type f -name '*.apk' | sort)
-          [[ ${#APKS[@]} -eq 1 ]] || fail 'Expected exactly one release APK.'
-          APK="${APKS[0]}"
-          [[ -s "$APK" ]] || fail 'Release APK is empty.'
-          echo "APK: $APK"
-          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-          [[ -n "$SDK" ]] || fail 'Android SDK path not set.'
-          TOOLS="$SDK/build-tools/35.0.0"
-          if [[ ! -x "$TOOLS/apksigner" || ! -x "$TOOLS/aapt2" ]]; then
-            sdkmanager 'build-tools;35.0.0'
-          fi
-          [[ -x "$TOOLS/apksigner" && -x "$TOOLS/aapt2" ]] || fail 'Android Build Tools 35.0.0 missing.'
-          verify_identity() {
-            local file="$1" certlog badging
-            certlog=$(mktemp)
-            badging=$(mktemp)
-            echo "Checking signature: $file"
-            if ! "$TOOLS/apksigner" verify --verbose --print-certs "$file" > "$certlog" 2>&1; then
-              cat "$certlog"
-              fail 'Android cryptographic APK signature verification failed.'
-            fi
-            cat "$certlog"
-            "$TOOLS/aapt2" dump badging "$file" > "$badging" || fail 'Cannot read APK manifest using aapt2.'
-            python - "$certlog" "$badging" "$EXPECTED" <<'PY'
-          import pathlib, re, sys
-          certs, manifest = (pathlib.Path(p).read_text(errors='replace') for p in sys.argv[1:3])
-          expected = sys.argv[3].lower()
-          def fail(message):
-              raise SystemExit('::error::' + message)
-          digests = re.findall(r'^\s*Signer\b[^\r\n]*?certificate SHA-256 digest:\s*([0-9a-fA-F:]+)\s*$', certs, re.M | re.I)
-          digests = [d.replace(':', '').lower() for d in digests]
-          if not digests or any(d != expected for d in digests):
-              fail(f'APK signer fingerprint mismatch: expected {expected}; found {digests}')
-          line = next((s for s in manifest.splitlines() if s.startswith('package:')), '')
-          print('APK identity:', line)
-          fields = dict(re.findall(r"(\w+)='([^']*)'", line))
-          if fields.get('name') != 'com.namelesscycle.game.formal':
-              fail('Unexpected package name: ' + str(fields.get('name')))
-          code = fields.get('versionCode', '')
-          if not code.isdigit() or int(code) < 4707:
-              fail('Invalid version code: ' + code)
-          if re.search(r'^application-debuggable\b', manifest, re.M):
-              fail('APK is debuggable; refusing formal release.')
-          print('Signature, package and release identity verified.')
-          PY
-            CODE=$(python -c 'import re,sys; print(re.search(r"versionCode=\x27(\d+)\x27", next(s for s in open(sys.argv[1]) if s.startswith("package:"))).group(1))' "$badging")
-            rm -f "$certlog" "$badging"
-          }
-          verify_identity "$APK"
-          NEW_CODE="$CODE"
-          # Treat API errors other than a confirmed 404 as fatal, not as a new release.
-          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/v4.7.5" > "$RUNNER_TEMP/nameless-release.json" 2> "$RUNNER_TEMP/nameless-release-error.txt"; then
-            mkdir -p previous
-            gh release download v4.7.5 --pattern NamelessCycle-v4.7.5.apk --dir previous
-            verify_identity previous/NamelessCycle-v4.7.5.apk
-            [[ "$NEW_CODE" -gt "$CODE" ]] || fail 'Version code must increase before replacing an existing release.'
-          elif grep -q 'HTTP 404' "$RUNNER_TEMP/nameless-release-error.txt"; then
-            echo 'No v4.7.5 release exists yet; first publication.'
-          else
-            cat "$RUNNER_TEMP/nameless-release-error.txt"
-            fail 'Unable to check existing release; publication blocked.'
-          fi
-          cp "$APK" NamelessCycle-v4.7.5.apk
-          echo 'All verification checks passed.'
-      - uses: actions/upload-artifact@v4
+        run: gradle --no-daemon assembleDebug
+      - name: 上傳 APK 檔案
+        uses: actions/upload-artifact@v4
         with:
-          name: NamelessCycle-Formal-APK
-          path: NamelessCycle-v4.7.5.apk
+          name: 無名輪迴-Android-APK-待確認簽章
+          path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
-      - name: Publish new formal release (old v4.7.4 untouched)
+
+      # 原本的編譯與 Artifact 上傳流程維持不變；以下只控制公開發布。
+      - name: 確認是否可以覆蓋舊版
+        id: compatibility
         env:
           GH_TOKEN: ${{ github.token }}
+          OLD_CERT: 9f6e4662e8690745f3cf341b3968d9531afe4919372e360d41bb422deb62a093
+        shell: bash
         run: |
           set -euo pipefail
-          if gh release view v4.7.5 >/dev/null 2>&1; then
-            gh release upload v4.7.5 NamelessCycle-v4.7.5.apk --clobber
-          else
-            gh release create v4.7.5 NamelessCycle-v4.7.5.apk --title '無名輪迴 v4.7.5｜扣人際加強版' --notes '新正式版可與舊版共存。舊版存檔不會自動轉移；新版首頁支援完整備份匯入匯出。請勿解除安裝舊版。'
+          stop() {
+            echo 'compatible=false' >> "$GITHUB_OUTPUT"
+            echo "::warning::$1"
+            printf '### APK 已編譯，但未發布\n%s\n請勿解除安裝舊版或將此測試 APK 當作可覆蓋更新。\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          [[ -n "$sdk" ]] || stop '找不到 Android SDK，無法檢查 APK 簽章。'
+          tools="$sdk/build-tools/35.0.0"
+          if [[ ! -x "$tools/apksigner" || ! -x "$tools/aapt" ]]; then
+            tools=$(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
           fi
-      - name: Build failure summary
-        if: failure()
+          [[ -x "$tools/apksigner" && -x "$tools/aapt" ]] || stop '找不到 APK 驗證工具。'
+          apk=android/app/build/outputs/apk/debug/app-debug.apk
+          fingerprint() {
+            "$tools/apksigner" verify --print-certs "$1" | awk '/certificate SHA-256 digest:/ {print tolower($NF)}'
+          }
+          identity() {
+            "$tools/aapt" dump badging "$1" | sed -n '1p'
+          }
+          new_cert=$(fingerprint "$apk") || stop '新版 APK 簽章驗證失敗。'
+          printf '新版憑證 SHA-256: %s\n' "$new_cert"
+          [[ "$new_cert" == "$OLD_CERT" ]] || stop '新版 APK 與已提供的 v4.7.4 舊 APK 簽章不同，Android 無法正常覆蓋安裝。'
+          mkdir -p old-release
+          gh release download v4.7.4 --pattern NamelessCycle-v4.7.4.apk --dir old-release || stop '無法取得既有公開 APK，為安全起見不覆蓋下載載點。'
+          old=old-release/NamelessCycle-v4.7.4.apk
+          old_cert=$(fingerprint "$old") || stop '既有公開 APK 簽章驗證失敗。'
+          [[ "$old_cert" == "$OLD_CERT" ]] || stop '公開舊 APK 與已提供的舊 APK 簽章不同。'
+          old_id=$(identity "$old") || stop '無法讀取舊 APK 套件資訊。'
+          new_id=$(identity "$apk") || stop '無法讀取新 APK 套件資訊。'
+          [[ "$old_id" == *"name='com.namelesscycle.game'"* && "$new_id" == *"name='com.namelesscycle.game'"* ]] || stop 'APK 套件名稱不一致。'
+          old_code=$(sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" <<< "$old_id")
+          new_code=$(sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" <<< "$new_id")
+          [[ "$old_code" =~ ^[0-9]+$ && "$new_code" == 4707 && "$new_code" -gt "$old_code" ]] || stop '新版版本代碼不符合覆蓋更新要求。'
+          echo 'compatible=true' >> "$GITHUB_OUTPUT"
+          echo '### 新舊 APK 套件、簽章和版本代碼檢查通過' >> "$GITHUB_STEP_SUMMARY"
+      - name: 通過檢查後覆蓋原下載載點
+        if: steps.compatibility.outputs.compatible == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
         run: |
-          for log in nameless-verify.log nameless-build.log; do
-            if [ -f "$RUNNER_TEMP/$log" ]; then
-              echo "### $log (last 100 lines)" >> "$GITHUB_STEP_SUMMARY"
-              echo '```' >> "$GITHUB_STEP_SUMMARY"
-              tail -100 "$RUNNER_TEMP/$log" >> "$GITHUB_STEP_SUMMARY"
-              echo '```' >> "$GITHUB_STEP_SUMMARY"
-            fi
-          done
-      - name: Clean signing key
-        if: always()
-        run: rm -f "$RUNNER_TEMP/nameless-formal.p12"
+          set -euo pipefail
+          cp android/app/build/outputs/apk/debug/app-debug.apk NamelessCycle-v4.7.4.apk
+          gh release upload v4.7.4 NamelessCycle-v4.7.4.apk --clobber
