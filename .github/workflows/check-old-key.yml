@@ -1,0 +1,65 @@
+name: 檢查第六次編譯的舊金鑰
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Restore exact historical Gradle cache
+        id: oldcache
+        uses: actions/cache/restore@v4
+        with:
+          key: 'gradle-home-v1|Linux-X64|build[e080f0fdc288b6f0c5023fd4b86f7a10]-a1fa3bb2534735bb06f55673a4ba731757edb970'
+          path: |
+            /home/runner/.gradle/caches
+            /home/runner/.gradle/notifications
+            /home/runner/.gradle/.setup-gradle
+          fail-on-cache-miss: false
+      - name: Inspect restored cache without creating a key
+        env:
+          CACHE_HIT: ${{ steps.oldcache.outputs.cache-hit }}
+          ORIGINAL_CERT: '9f6e4662e8690745f3cf341b3968d9531afe4919372e360d41bb422deb62a093'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$CACHE_HIT" != true ]]; then
+            echo 'CACHE_NOT_RESTORED: Cannot conclude whether original key exists.'
+            exit 1
+          fi
+          python3 - <<'PY'
+          import os, pathlib, hashlib, subprocess
+          root = pathlib.Path('/home/runner/.gradle')
+          expected = os.environ['ORIGINAL_CERT']
+          candidates = []
+          for p in root.rglob('*'):
+              if p.is_symlink() or not p.is_file():
+                  continue
+              try:
+                  with p.open('rb') as f:
+                      magic = f.read(4)
+                  if p.suffix.lower() in {'.jks', '.keystore', '.p12', '.pfx', '.bks', '.jceks'} or magic in {bytes.fromhex('feedfeed'), bytes.fromhex('cececece')}:
+                      candidates.append(p)
+              except OSError:
+                  pass
+          print('KEYSTORE_CANDIDATES:', len(candidates))
+          matched = False
+          for p in candidates:
+              print('Candidate:', p)
+              result = subprocess.run(['keytool', '-exportcert', '-keystore', str(p), '-alias', 'androiddebugkey', '-storepass', 'android'], capture_output=True)
+              if result.returncode == 0:
+                  fingerprint = hashlib.sha256(result.stdout).hexdigest()
+                  print('Certificate SHA256:', fingerprint)
+                  if fingerprint == expected:
+                      print('ORIGINAL_CERT_MATCH:', p)
+                      matched = True
+              else:
+                  print('Could not read standard Android debug alias.')
+          if matched:
+              print('MATCH_FOUND: Further private-key verification is required. No key has been exported.')
+          elif candidates:
+              print('NO_VERIFIED_MATCH: Candidates require further examination.')
+          else:
+              print('NO_KEYSTORE_CANDIDATES: No recognizable keystore files found in restored Gradle directories.')
+          PY
